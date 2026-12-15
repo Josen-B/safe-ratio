@@ -564,15 +564,22 @@ fn render_table(rows: &[OutputRow]) -> String {
     let right_aligned = [false, false, false, false, true, true, true, true, true];
     let mut output = String::new();
     push_table_row(&mut output, &headers, &widths, &right_aligned);
+    let mut separator = String::new();
     for (index, width) in widths.iter().enumerate() {
         if index > 0 {
-            output.push_str("  ");
+            separator.push_str("  ");
         }
-        output.push_str(&"-".repeat(*width));
+        separator.push_str(&"-".repeat(*width));
     }
-    output.push('\n');
-    for fields in &data {
+    separator.push('\n');
+    output.push_str(&separator);
+
+    let multiple_groups = rows.iter().filter(|row| row.scope == "group").count() > 1;
+    for (row, fields) in rows.iter().zip(&data) {
         push_table_row(&mut output, fields, &widths, &right_aligned);
+        if multiple_groups && row.scope == "group" {
+            output.push_str(&separator);
+        }
     }
     output
 }
