@@ -1,3 +1,57 @@
+//! `safe-ratio` counts effective safe and unsafe Rust code lines per Cargo
+//! package and overall, then prints a table or CSV report.
+//!
+//! # Quick start
+//!
+//! Run the command from a Git checkout containing one or more Cargo packages.
+//! The third command uses `safe-ratio`, the exact package name in this
+//! repository. Replace it with an exact Cargo package name from the checkout
+//! you are scanning.
+//!
+//! ```sh
+//! safe-ratio --help
+//! safe-ratio .
+//! safe-ratio safe-ratio
+//! safe-ratio --csv .
+//! ```
+//!
+//! # Selection scope
+//!
+//! Pass relative directories, exact Cargo package names, or both. A directory
+//! selects every tracked Cargo package at or beneath it, while a package name
+//! must be globally unambiguous. An existing directory takes precedence over a
+//! package name. `--list <FILE>` reads one selector per line and ignores empty
+//! lines and lines whose first non-whitespace character is `#`. Directory
+//! selectors must stay within the current directory. Each package is counted
+//! once, in the first selection that claims it.
+//!
+//! # Counting rules
+//!
+//! The scan reads paths reported by `git ls-files -z` and assigns each tracked
+//! `.rs` file to its nearest enclosing discovered Cargo package. Tests,
+//! examples, generated Rust files, and `build.rs` count when tracked. Untracked
+//! files are skipped. Blank lines and comment-only lines are excluded, and a
+//! line containing code and a comment counts once.
+//!
+//! The safe percentage is `100 × safe_lines / total_lines`, or `N/A` when
+//! `total_lines` is zero. Explicit `unsafe` blocks and `unsafe fn` items mark
+//! every effective line from the `unsafe` keyword through the closing brace, or
+//! through the declaration semicolon for bodyless functions. Other `unsafe`
+//! uses mark only the keyword line. A line shared by safe and unsafe code
+//! counts once as unsafe, and nested regions never double-count.
+//!
+//! # Limitations
+//!
+//! This is a lexical measure that runs before `cfg` evaluation and macro
+//! expansion. It requires Git on `PATH`, scans only Git-tracked UTF-8 paths,
+//! and cannot establish memory safety. Cargo manifests without a `[package]`
+//! table are skipped.
+//!
+//! [`loc::count_lines`] implements the lexical counting rules, [`Totals`]
+//! stores aggregated row counts, [`Package`] describes a discovered package,
+//! and [`GroupPlan`] records selector order. [`scan_packages`] builds package
+//! totals while [`render_csv`] and [`render_table`] format the final report.
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -6,8 +60,10 @@ use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+/// Lexes Rust source and counts effective safe and unsafe lines.
 mod loc;
 
+/// Usage text printed for `-h` and `--help`.
 const HELP: &str = "\
 safe-ratio - report Safe Code effective-line ratios for tracked Cargo packages
 
@@ -33,24 +89,33 @@ whole unsafe fn bodies, and lines with other unsafe declarations are counted
 as unsafe.
 ";
 
+/// Aggregated file and effective-line counts for one report row.
 #[derive(Clone, Copy, Debug, Default)]
 struct Totals {
+    /// Number of scanned Rust files contributing to these totals.
     file_count: u64,
+    /// Number of effective code lines outside unsafe regions.
     safe_lines: u64,
+    /// Number of effective code lines inside unsafe regions.
     unsafe_lines: u64,
 }
 
+/// Accumulation and percentage formatting for [`Totals`].
 impl Totals {
+    /// Adds the file and line counts from `other` into `self`.
     fn add(&mut self, other: Self) {
         self.file_count += other.file_count;
         self.safe_lines += other.safe_lines;
         self.unsafe_lines += other.unsafe_lines;
     }
 
+    /// Returns the sum of safe and unsafe effective lines.
     fn total_lines(self) -> u64 {
         self.safe_lines + self.unsafe_lines
     }
 
+    /// Returns `N/A` for zero total, otherwise formats the safe line ratio with
+    /// two decimal places and a trailing percent sign.
     fn safe_percent(self) -> String {
         let total = self.total_lines();
         if total == 0 {
@@ -61,33 +126,53 @@ impl Totals {
     }
 }
 
+/// A Cargo package discovered from a tracked `Cargo.toml` manifest.
 #[derive(Clone, Debug)]
 struct Package {
+    /// Package name from `[package].name`.
     name: String,
+    /// Directory containing the package manifest.
     dir: PathBuf,
+    /// Slash-separated display path for `dir`.
     rel_path: String,
 }
 
+/// One selection group and the package indices it contributes.
 struct GroupPlan {
+    /// Original selector text used as the group label.
     label: String,
+    /// Slash-separated display path of the selected directory or package.
     rel_path: String,
+    /// Package indices in this group, excluding packages claimed earlier.
     packages: Vec<usize>,
 }
 
+/// One report row for a package, a selection group, or the overall result.
 struct OutputRow {
+    /// Row category, one of `component`, `group`, or `overall`.
     scope: &'static str,
+    /// Selector label for component and group rows, empty for the overall row.
     group: String,
+    /// Package name for component rows, empty for subtotals and the overall row.
     package: String,
+    /// Slash-separated display path for the row.
     relative_path: String,
+    /// Aggregated counts shown on the row.
     totals: Totals,
 }
 
+/// Parsed command-line options and selectors.
 struct Cli {
+    /// Whether to render CSV instead of the aligned text table.
     csv: bool,
+    /// Whether help was requested with `-h` or `--help`.
     help: bool,
+    /// Directory and package selectors in request order.
     selectors: Vec<String>,
 }
 
+/// Runs the CLI, printing any returned error to standard error and exiting with
+/// status `1`.
 fn main() {
     if let Err(error) = run() {
         eprintln!("error: {error}");
@@ -95,6 +180,19 @@ fn main() {
     }
 }
 
+/// Parses arguments and executes the full report pipeline.
+///
+/// After successful argument parsing, `--help` prints [`HELP`] and returns
+/// without requiring selectors. A normal run collects Git-tracked paths,
+/// discovers Cargo packages, resolves deduplicated selection groups, scans
+/// selected packages, renders the report, and writes it to standard output.
+///
+/// # Errors
+///
+/// Returns a message for invalid arguments, missing selectors, Git or manifest
+/// discovery failures, selector resolution failures, source scanning failures,
+/// or a failed write to standard output. [`main`] prints the message to
+/// standard error.
 fn run() -> Result<(), String> {
     let cli = parse_args(env::args().skip(1))?;
     if cli.help {
@@ -129,6 +227,18 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// Parses command-line arguments in order into a [`Cli`] value.
+///
+/// Recognizes `--csv`, `-h`, `--help`, `--list <FILE>`, and `--list=<FILE>`.
+/// Selectors loaded by `--list` are inserted at the option's position. A lone
+/// `--` stops option parsing and treats all remaining arguments as selectors.
+/// A lone `-` is treated as a selector.
+///
+/// # Errors
+///
+/// Returns a message for a missing `--list` argument, an empty `--list=` path,
+/// a list file that cannot be read as UTF-8 text, or an unknown option other
+/// than lone `-`.
 fn parse_args<I>(args: I) -> Result<Cli, String>
 where
     I: IntoIterator<Item = String>,
@@ -181,6 +291,14 @@ where
     Ok(cli)
 }
 
+/// Appends trimmed selectors from a text file to `selectors`.
+///
+/// Empty lines and lines whose first non-whitespace character is `#` are
+/// ignored. Inline comments are not supported.
+///
+/// # Errors
+///
+/// Returns a message when `file` cannot be read as UTF-8 text.
 fn append_list_selectors(file: &str, selectors: &mut Vec<String>) -> Result<(), String> {
     let contents = fs::read_to_string(file)
         .map_err(|error| format!("failed to read selector list `{file}`: {error}"))?;
@@ -194,6 +312,15 @@ fn append_list_selectors(file: &str, selectors: &mut Vec<String>) -> Result<(), 
     Ok(())
 }
 
+/// Collects Git-tracked paths from the current working directory.
+///
+/// Runs `git ls-files -z` and splits its NUL-delimited output while preserving
+/// command order. Paths are relative to the Git invocation context.
+///
+/// # Errors
+///
+/// Returns a message when Git cannot be started, exits unsuccessfully, or
+/// reports a path that is not valid UTF-8.
 fn tracked_files() -> Result<Vec<PathBuf>, String> {
     let output = Command::new("git")
         .args(["ls-files", "-z"])
@@ -218,6 +345,17 @@ fn tracked_files() -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
+/// Discovers Cargo packages from tracked `Cargo.toml` files.
+///
+/// Manifests are processed in sorted path order, and manifests without a
+/// `[package]` table are skipped. Each package records its name, parent
+/// directory, and slash-separated relative path. The result is sorted by
+/// relative path and then by package name.
+///
+/// # Errors
+///
+/// Returns a message when a manifest cannot be read or parsed, when `[package]`
+/// is not a TOML table, or when `[package].name` is missing or not a string.
 fn discover_packages(files: &[PathBuf]) -> Result<Vec<Package>, String> {
     let mut manifests: Vec<&PathBuf> = files
         .iter()
@@ -269,6 +407,10 @@ fn discover_packages(files: &[PathBuf]) -> Result<Vec<Package>, String> {
     Ok(packages)
 }
 
+/// Maps each package name to every matching index in `packages`.
+///
+/// Duplicate names keep all indices so [`resolve_selector`] can report
+/// ambiguity.
 fn package_name_index(packages: &[Package]) -> HashMap<String, Vec<usize>> {
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, package) in packages.iter().enumerate() {
@@ -277,6 +419,15 @@ fn package_name_index(packages: &[Package]) -> HashMap<String, Vec<usize>> {
     by_name
 }
 
+/// Plans one [`GroupPlan`] per selector while assigning each package once.
+///
+/// Selectors are resolved in request order. A selector whose packages were all
+/// claimed by earlier groups still produces a group with an empty package list.
+///
+/// # Errors
+///
+/// Returns the error from [`resolve_selector`] when a selector cannot be
+/// resolved.
 fn plan_groups(
     selectors: &[String],
     packages: &[Package],
@@ -303,11 +454,26 @@ fn plan_groups(
     Ok(groups)
 }
 
+/// The result of resolving one directory or package-name selector.
 struct ResolvedSelector {
+    /// Slash-separated display path of the selected directory or package.
     rel_path: String,
+    /// Matching package indices in package sort order.
     packages: Vec<usize>,
 }
 
+/// Resolves a directory selector or an exact Cargo package name.
+///
+/// An existing directory takes precedence over a package name and selects all
+/// discovered packages at or beneath it. Otherwise the selector must match one
+/// exact package name. The returned relative path identifies the selected
+/// directory or package for display.
+///
+/// # Errors
+///
+/// Returns a message if a directory selector is absolute or escapes the
+/// current directory, if a selected directory contains no tracked Cargo
+/// package, if a package name is ambiguous, or if the selector matches nothing.
 fn resolve_selector(
     raw: &str,
     packages: &[Package],
@@ -356,6 +522,16 @@ fn resolve_selector(
     ))
 }
 
+/// Lexically normalizes a relative directory selector.
+///
+/// `Component::CurDir` entries are dropped and `Component::ParentDir` entries
+/// pop the preceding component. The result is empty for `.` and contains only
+/// normal components.
+///
+/// # Errors
+///
+/// Returns a message when `..` would escape the current directory or when a
+/// root or platform prefix makes the selector non-relative.
 fn normalize_directory(raw: &str) -> Result<PathBuf, String> {
     let mut normalized = PathBuf::new();
     for component in Path::new(raw).components() {
@@ -379,6 +555,10 @@ fn normalize_directory(raw: &str) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+/// Reports whether `package_dir` equals `selected_dir` or lies beneath it.
+///
+/// An empty `selected_dir` represents the current directory and matches every
+/// package. Comparison uses path components, so partial names do not match.
 fn is_within(package_dir: &Path, selected_dir: &Path) -> bool {
     if selected_dir.as_os_str().is_empty() {
         return true;
@@ -386,6 +566,17 @@ fn is_within(package_dir: &Path, selected_dir: &Path) -> bool {
     package_dir.starts_with(selected_dir)
 }
 
+/// Counts effective lines for every selected package.
+///
+/// Tracked files with a `.rs` extension are visited in sorted path order and
+/// assigned to their nearest enclosing package. Files without a package or
+/// belonging to an unselected package are skipped. The returned vector
+/// parallels `packages` and leaves unselected entries at zero.
+///
+/// # Errors
+///
+/// Returns a message when a selected Rust file cannot be read as UTF-8 text or
+/// when [`loc::count_lines`] rejects its source.
 fn scan_packages(
     files: &[PathBuf],
     packages: &[Package],
@@ -429,6 +620,11 @@ fn scan_packages(
     Ok(totals)
 }
 
+/// Finds the nearest enclosing package for a tracked file.
+///
+/// Walks from the file's parent directory upward and returns the package index
+/// for the first matching directory, or `None` when no ancestor is a package
+/// root.
 fn nearest_package(file: &Path, package_dirs: &HashMap<PathBuf, usize>) -> Option<usize> {
     let mut current = file.parent();
     while let Some(dir) = current {
@@ -440,6 +636,12 @@ fn nearest_package(file: &Path, package_dirs: &HashMap<PathBuf, usize>) -> Optio
     None
 }
 
+/// Builds component, group, and overall rows in report order.
+///
+/// Each package assigned to a group produces a `component` row, each group
+/// produces a `group` subtotal row even when its package list is empty, and the
+/// final `overall` row sums every selected package once. The overall row uses
+/// `.` as its relative path.
 fn build_rows(groups: &[GroupPlan], packages: &[Package], totals: &[Totals]) -> Vec<OutputRow> {
     let mut rows = Vec::new();
     let mut overall = Totals::default();
@@ -477,6 +679,10 @@ fn build_rows(groups: &[GroupPlan], packages: &[Package], totals: &[Totals]) -> 
     rows
 }
 
+/// Renders report rows as CSV text with a header row and a trailing newline.
+///
+/// Each field is passed through [`escape_csv`] and fields are separated by
+/// commas.
 fn render_csv(rows: &[OutputRow]) -> String {
     let mut output = String::from(
         "scope,group,package,relative_path,file_count,safe_lines,unsafe_lines,total_lines,safe_percent\n",
@@ -504,6 +710,11 @@ fn render_csv(rows: &[OutputRow]) -> String {
     output
 }
 
+/// Escapes one CSV field when required.
+///
+/// A field containing commas, double quotes, line breaks, or leading or
+/// trailing whitespace is enclosed in double quotes, with internal double
+/// quotes doubled. Other fields are returned unchanged.
 fn escape_csv(field: &str) -> String {
     let needs_quotes = field.contains(',')
         || field.contains('"')
@@ -526,6 +737,12 @@ fn escape_csv(field: &str) -> String {
     escaped
 }
 
+/// Renders report rows as an aligned text table.
+///
+/// Text columns are left-aligned and numeric columns are right-aligned, with a
+/// separator after the header and after every group row. Column widths use
+/// character counts rather than terminal display widths, so wide glyphs can
+/// affect visual alignment.
 fn render_table(rows: &[OutputRow]) -> String {
     let headers = [
         "scope".to_string(),
@@ -583,6 +800,14 @@ fn render_table(rows: &[OutputRow]) -> String {
     output
 }
 
+/// Appends one space-padded table row to `output`.
+///
+/// `widths` and `right_aligned` must contain one entry per field. Columns are
+/// separated by two spaces and the row ends with a newline.
+///
+/// # Panics
+///
+/// Panics when `widths` or `right_aligned` has fewer entries than `fields`.
 fn push_table_row(
     output: &mut String,
     fields: &[String],
@@ -609,6 +834,10 @@ fn push_table_row(
     output.push('\n');
 }
 
+/// Joins the normal components of `path` with `/` for display.
+///
+/// Non-normal components are omitted and invalid UTF-8 sequences are replaced.
+/// The result is not a canonical filesystem path.
 fn slash_path(path: &Path) -> String {
     path.components()
         .filter_map(|component| match component {
@@ -619,6 +848,7 @@ fn slash_path(path: &Path) -> String {
         .join("/")
 }
 
+/// Returns a slash-separated display path, or `.` for an empty path.
 fn display_rel_path(path: &Path) -> String {
     let rendered = slash_path(path);
     if rendered.is_empty() {
