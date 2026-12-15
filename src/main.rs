@@ -574,10 +574,9 @@ fn render_table(rows: &[OutputRow]) -> String {
     separator.push('\n');
     output.push_str(&separator);
 
-    let multiple_groups = rows.iter().filter(|row| row.scope == "group").count() > 1;
     for (row, fields) in rows.iter().zip(&data) {
         push_table_row(&mut output, fields, &widths, &right_aligned);
-        if multiple_groups && row.scope == "group" {
+        if row.scope == "group" {
             output.push_str(&separator);
         }
     }
