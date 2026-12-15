@@ -1,0 +1,8 @@
+[package]
+name = "safe-ratio"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+toml = "0.9"
+rustc_lexer = "0.1.0"
