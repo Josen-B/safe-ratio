@@ -3,6 +3,7 @@ name = "safe-ratio"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
+authors = ["Josen-B <baiqiaosen@gmail.com>"]
 description = "Count safe and unsafe lines of Rust code by Cargo package, directory, and repository"
 repository = "https://github.com/Josen-B/safe-ratio"
 readme = "README.md"
