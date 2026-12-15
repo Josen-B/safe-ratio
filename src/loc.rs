@@ -22,7 +22,7 @@ pub fn count_lines(source: &str) -> Result<(usize, usize), String> {
     let mut line = 0usize;
     for raw in rustc_lexer::tokenize(source) {
         let start = offset;
-        let end = start + raw.len as usize;
+        let end = start + raw.len;
         let text = source
             .get(start..end)
             .ok_or_else(|| format!("lexer returned invalid byte range {start}..{end}"))?;
@@ -30,7 +30,7 @@ pub fn count_lines(source: &str) -> Result<(usize, usize), String> {
         let end_line = start_line + count_newlines(text);
 
         match raw.kind {
-            TokenKind::Whitespace | TokenKind::LineComment { .. } => {}
+            TokenKind::Whitespace | TokenKind::LineComment => {}
             TokenKind::BlockComment { terminated, .. } => {
                 if !terminated {
                     return Err(format!(
@@ -285,4 +285,94 @@ fn find_matching_brace(tokens: &[Token<'_>], open_index: usize) -> Option<usize>
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_lines;
+
+    #[test]
+    fn ignores_unsafe_in_strings_and_nested_comments() {
+        let source = r##"fn main() {
+    let text = "unsafe { }";
+    /* outer
+       /* nested unsafe { */
+       still comment
+    */
+    let raw = r#"unsafe { }"#;
+    // unsafe {
+}
+"##;
+
+        assert_eq!(count_lines(source), Ok((4, 0)));
+    }
+
+    #[test]
+    fn deduplicates_nested_unsafe_blocks_and_mixed_lines() {
+        let source = r"fn main() {
+    let outer = unsafe {
+        unsafe { work() };
+        finish()
+    };
+    let mixed = unsafe { work() }; let safe = 1;
+    let plain = 2;
+}
+";
+
+        assert_eq!(count_lines(source), Ok((3, 5)));
+    }
+
+    #[test]
+    fn counts_multiline_unsafe_fn_signature_and_body() {
+        let source = r#"unsafe extern "C" fn convert<T>(
+    value: T,
+) -> T
+where
+    T: Copy,
+{
+    value
+}
+
+trait Ops {
+    unsafe fn declared(&self);
+}
+"#;
+
+        assert_eq!(count_lines(source), Ok((2, 9)));
+    }
+
+    #[test]
+    fn marks_only_keyword_line_for_other_unsafe_declarations() {
+        let source = r#"unsafe trait Marker {}
+
+unsafe impl Marker for Thing {}
+
+unsafe extern "C" {
+    fn external();
+}
+
+#[unsafe(export_name = "entry")]
+fn entry() {}
+
+type Callback = unsafe fn();
+
+fn safe() {}
+"#;
+
+        assert_eq!(count_lines(source), Ok((4, 5)));
+    }
+
+    #[test]
+    fn returns_zero_for_no_effective_code() {
+        assert_eq!(count_lines(""), Ok((0, 0)));
+        assert_eq!(count_lines(" \t\r\n\n"), Ok((0, 0)));
+
+        let comments = r"// line comment
+/// doc comment
+/* block
+   /* nested */
+*/
+";
+        assert_eq!(count_lines(comments), Ok((0, 0)));
+    }
 }

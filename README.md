@@ -1,98 +1,121 @@
 # safe-ratio
 
-`safe-ratio` 是一个 Rust 命令行工具，按有效代码行数统计每个 Cargo 包、每组组件和整体的 Safe Code 占比。可以直接指定目录和包名，也可以从清单读取统计范围。工具直接读取源码，无需编译被统计的项目。
+Count safe and unsafe lines of Rust code across Cargo packages. Get a table in
+your terminal or export a CSV with per-package counts, group subtotals, and a
+weighted total. The scan reads source files directly, so you can inspect a
+cross-platform project without building it.
 
-## 快速开始
+[简体中文](https://github.com/Josen-B/safe-ratio/blob/main/README.zh-CN.md)
 
-安装前请确认已安装 Git 和 Rust 工具链（含 Cargo）。
+## Install
 
-```bash
+You need Rust 1.85 or newer with Cargo to build the tool, and Git on your
+`PATH` to run it.
+
+For a published release, install from crates.io.
+
+```sh
+cargo install safe-ratio --locked
+```
+
+For the latest revision, including changes before the first release, install from GitHub.
+
+```sh
 cargo install --git https://github.com/Josen-B/safe-ratio.git --locked
 ```
 
-在要统计的 Git 仓库根目录执行以下命令，扫描当前目录及其子目录中的所有 Cargo 包。
+## Quick start
 
-```bash
+Run this from the root of a Git checkout containing one or more Cargo packages.
+
+```sh
 safe-ratio .
 ```
 
-默认输出表格。每个包占一行，每组之后显示小计，最后一行 `overall` 显示整体占比。运行 `safe-ratio --help` 可查看全部参数。
-
-## 选择组件
-
-以 [TGOSKits](https://github.com/rcore-os/tgoskits) 为例，在仓库根目录按目录统计七组组件。
-
-```bash
-safe-ratio os/arceos components drivers fs memory net platforms
-```
-
-也可以使用各包 `Cargo.toml` 中的 `[package].name` 精确选择组件。
-
-```bash
-safe-ratio ax-hal ax-runtime ax-net
-```
-
-目录会递归选中其下的包。多个选择范围重叠时，每个包只计入最先匹配的组。包名有歧义时，请改用相对目录路径。
-
-### 使用清单并导出 CSV
-
-把常用的统计范围保存为 `components.txt`。每行可以写一个目录或一个包名，空行和以 `#` 开头的注释行会被忽略。目录路径相对于运行命令时的工作目录解析。
-
-```text
-# ArceOS 和共享组件
-os/arceos
-components
-drivers
-fs
-memory
-net
-platforms
-```
-
-```bash
-safe-ratio --list components.txt
-safe-ratio --list components.txt --csv > safe-lines.csv
-```
-
-CSV 中的 `scope` 区分组件明细（`component`）、分组小计（`group`）和整体汇总（`overall`）。如果要自行汇总，请只对 `component` 行求和，避免重复计算。
-
-| 字段 | 含义 |
-| --- | --- |
-| `group` | 命令行或清单中的目录或包名 |
-| `package`、`relative_path` | Cargo 包名和相对路径 |
-| `file_count` | 统计的 Rust 文件数 |
-| `safe_lines`、`unsafe_lines` | Safe 和 Unsafe 有效代码行数 |
-| `total_lines` | 两类有效代码行数之和 |
-| `safe_percent` | Safe 行数占有效代码行数的百分比 |
-
-## 如何计算
-
-**Safe Code 占比 = Safe 有效行数 ÷ 全部有效行数 × 100%**。分组和整体先分别累加行数，再计算百分比。有效行数为零时显示 `N/A`。
-
-工具通过 `git ls-files` 获取 Git 跟踪的文件，读取工作区当前内容。每个 `.rs` 文件归属于最近一级包含 `[package]` 的 Cargo 包。选中包内的测试、示例和 `build.rs` 也会计入。README、清单文件和未跟踪文件均排除在外。
-
-工具使用 `rustc_lexer` 进行词法分析，按以下规则统计物理行。
-
-- 跳过空行和纯注释行，包括文档注释和嵌套块注释。代码与注释共存的行仍计一行，单独的花括号也计一行。
-- 显式 `unsafe { ... }` 块和 `unsafe fn` 从 `unsafe` 关键字所在行到结束花括号所在行，所有有效行都计入 Unsafe。
-- 对于 `unsafe impl`、`unsafe trait`、`unsafe extern` 等其他声明，只标记 `unsafe` 关键字所在行。
-- 同一行出现多个 Unsafe 区域只计一次。Safe 和 Unsafe 混合的行归入 Unsafe。注释和字符串中的 `unsafe` 不影响分类。
-
-例如，下面的函数有 5 行有效代码，其中 Unsafe 块占 3 行，Safe Code 占比为 40%。
+For example, a package with this single source file has five effective lines.
+Three belong to the `unsafe` block, including its opening and closing lines.
 
 ```rust
 fn first(bytes: &[u8; 4]) -> u8 {
-    // 数组长度为 4，索引 0 有效。
+    // SAFETY: The array has four elements, so index zero is in bounds.
     unsafe {
         *bytes.get_unchecked(0)
     }
 }
 ```
 
-统计基于宏展开前的源码，包含条件编译分支。该比例反映源码中 Unsafe 区域的规模，不能证明程序的内存安全性。
+The last row reports **40.00%** safe lines. With `safe-ratio --csv .`, a
+package named `demo` at the repository root produces the following report.
 
-## 许可证
+```csv
+scope,group,package,relative_path,file_count,safe_lines,unsafe_lines,total_lines,safe_percent
+component,.,demo,.,1,2,3,5,40.00%
+group,.,,.,1,2,3,5,40.00%
+overall,,,.,1,2,3,5,40.00%
+```
+
+## Select packages
+
+Pass relative directories, exact Cargo package names, or both. This example
+selects two directories and a package named `my-cli`.
+
+```sh
+safe-ratio crates/core crates/io my-cli
+```
+
+For repeated scans, save one directory or package name per line in
+`components.txt`. Blank lines and lines starting with `#` are ignored.
+
+```text
+# Libraries
+crates/core
+crates/io
+
+# Command-line package
+my-cli
+```
+
+```sh
+safe-ratio --list components.txt
+safe-ratio --list components.txt --csv > safe-lines.csv
+```
+
+- Paths are relative to the directory where you run the command, including
+  paths read from a list. A directory selects all packages beneath it.
+- An existing directory takes precedence over a package name. Use a path
+  when multiple packages share a name.
+- Each package appears in the first matching group only. Put specific
+  selections before broader ones to break out a subset.
+- When aggregating CSV data yourself, sum only the `component` rows.
+  The `group` and `overall` rows already include those counts.
+
+## Counting rules
+
+**Safe percentage = 100 × safe lines / total effective lines.** Each subtotal
+and the overall result use summed line counts. An empty denominator yields
+`N/A`.
+
+The tool scans the working-tree contents of Git-tracked `.rs` files. Each file
+belongs to the nearest enclosing Cargo package. Tracked tests, examples,
+generated Rust files, and `build.rs` count. Untracked files are skipped.
+
+- Blank lines and comment-only lines, including doc comments, are skipped.
+  A line containing code and a comment counts once. Braces count as code.
+- An explicit `unsafe { ... }` block or `unsafe fn` counts from the line
+  containing `unsafe` through the closing brace, including the signature.
+- Other uses such as `unsafe impl`, `unsafe trait`, and `unsafe extern`
+  mark the keyword line. Text inside comments and strings cannot introduce
+  an unsafe region.
+- A line shared by safe and unsafe code counts once as unsafe. Nested
+  regions never double-count a line.
+
+This is a lexical measure of source code. It includes conditional branches
+before feature selection and reads macros before expansion. The percentage
+describes how much code falls inside these regions. It cannot establish
+memory safety.
+
+## License
 
 Copyright 2026 Josen-B
 
-本项目采用 [Apache License 2.0](LICENSE)。
+Licensed under the [Apache License 2.0](https://github.com/Josen-B/safe-ratio/blob/main/LICENSE).

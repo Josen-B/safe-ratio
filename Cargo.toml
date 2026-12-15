@@ -2,7 +2,13 @@
 name = "safe-ratio"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
+description = "Count safe and unsafe lines of Rust code by Cargo package, directory, and repository"
+repository = "https://github.com/Josen-B/safe-ratio"
+readme = "README.md"
 license = "Apache-2.0"
+keywords = ["unsafe", "loc", "metrics", "static-analysis", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 toml = "0.9"
